@@ -222,6 +222,169 @@ inject_ssh_env() {
   return 1
 }
 
+# Recognize the option we generated so a split of a split uses the original
+# invocation, including any RemoteCommand supplied by the user with -o.
+SSH_CWD_OVERRIDE='RemoteCommand=: tmux-ssh-split-cwd-v1; '
+
+parse_openssh_command() {
+  local pid="$1" command="$2"
+  local -a args
+  local arg flag value
+  local end_options=
+
+  if [[ -r "/proc/${pid}/cmdline" ]]
+  then
+    mapfile -d '' -t args < "/proc/${pid}/cmdline"
+  elif [[ "$command" =~ ^[^[:space:]]+[[:space:]][[:alnum:]_@./:-]+$ ]]
+  then
+    # ps does not preserve argument boundaries. Only use it for a simple host.
+    read -r -a args <<< "$command"
+  else
+    return 1
+  fi
+
+  [[ "${args[0]##*/}" == ssh ]] || return 1
+  SSH_BINARY="${args[0]}"
+  SSH_OPTIONS=()
+  SSH_DESTINATION=
+  set -- "${args[@]:1}"
+
+  while (( $# ))
+  do
+    arg="$1"
+    shift
+    if [[ -z "$end_options" && "$arg" == -- ]]
+    then
+      end_options=1
+      [[ -z "$SSH_DESTINATION" ]] && continue
+      break
+    elif [[ -z "$end_options" && "$arg" == -?* ]]
+    then
+      # OpenSSH accepts grouped flags and attached option values.
+      arg="${arg#-}"
+      while [[ -n "$arg" ]]
+      do
+        flag="${arg:0:1}"
+        arg="${arg:1}"
+        case "$flag" in
+          B|b|c|D|E|e|F|I|i|J|L|l|m|O|o|p|P|Q|R|S|W|w)
+            if [[ -n "$arg" ]]
+            then
+              value="$arg"
+            else
+              (( $# )) || return 1
+              value="$1"
+              shift
+            fi
+            if [[ "$flag" != o || "$value" != "$SSH_CWD_OVERRIDE"* ]]
+            then
+              SSH_OPTIONS+=("-$flag" "$value")
+            fi
+            break
+            ;;
+          4|6|A|a|C|f|G|g|K|k|M|N|n|q|s|T|t|V|v|X|x|Y|y|Z)
+            SSH_OPTIONS+=("-$flag")
+            ;;
+          *) return 1 ;;
+        esac
+      done
+    elif [[ -z "$SSH_DESTINATION" ]]
+    then
+      SSH_DESTINATION="$arg"
+    else
+      set -- "$arg" "$@"
+      break
+    fi
+  done
+
+  SSH_REMOTE_ARGS=("$@")
+  [[ -n "$SSH_DESTINATION" ]]
+}
+
+quote_shell_arg() {
+  printf "'%s'" "${1//\'/\'\\\'\'}"
+}
+
+quote_remote_dir() {
+  # shellcheck disable=SC2016 # Expand HOME on the remote host.
+  case "$1" in
+    '$HOME') printf '"$HOME"' ;;
+    '$HOME/'*) printf '"$HOME"%s' "$(quote_shell_arg "${1#\$HOME}")" ;;
+    *) quote_shell_arg "$1" ;;
+  esac
+}
+
+remote_cd_command() {
+  local cwd="$1" parent="${1%/*}"
+  printf 'cd %s 2>/dev/null' "$(quote_remote_dir "$cwd")"
+  if [[ -n "$parent" && "$parent" != "$cwd" ]]
+  then
+    printf ' || cd %s' "$(quote_remote_dir "$parent")"
+  fi
+}
+
+get_openssh_remote_command() {
+  local -a options=("${SSH_OPTIONS[@]}")
+  local i config command
+  local newline_marker="__tmux_ssh_split_newline_${BASHPID}_${RANDOM}__"
+
+  # ssh -G emits a line per setting. Keep embedded newlines in a CLI
+  # RemoteCommand distinguishable from the following settings in its output.
+  for (( i = 0; i < ${#options[@]}; i++ ))
+  do
+    case "${options[i]}" in
+      -o)
+        (( ++i ))
+        if [[ "${options[i],,}" =~ ^[[:blank:]]*remotecommand[=[:blank:]] ]]
+        then
+          options[i]="${options[i]//$'\n'/$newline_marker}"
+        fi
+        ;;
+      -[BbcDEeFIiJLlmOpPQRSWw]) (( ++i )) ;;
+    esac
+  done
+
+  config="$("$SSH_BINARY" -G "${options[@]}" -- "$SSH_DESTINATION" </dev/null 2>/dev/null)" || return 1
+  command="$(sed -n 's/^remotecommand //p' <<< "$config")"
+  [[ "$command" != *$'\n'* ]] || return 1
+  printf '%s' "${command//$newline_marker/$'\n'}"
+}
+
+build_openssh_split() {
+  local -a override=()
+  local cwd cd_command remote_command
+
+  # Positional commands are removed only when --strip-cmd is enabled.
+  if [[ -n "$KEEP_REMOTE_CWD" ]] && (( ${#SSH_REMOTE_ARGS[@]} == 0 )) &&
+    cwd="$(get_remote_path)" && [[ -n "$cwd" ]]
+  then
+    if remote_command="$(get_openssh_remote_command)"
+    then
+      SSH_SPLIT_CWD="$cwd"
+      cd_command="$(remote_cd_command "$cwd")"
+
+      if [[ -n "$remote_command" && "${remote_command,,}" != none ]]
+      then
+        remote_command="$cd_command; $remote_command"
+        # ssh -G already expanded the command's tokens. Escape every percent
+        # before passing the combined command through OpenSSH a second time.
+        override=(-o "$SSH_CWD_OVERRIDE${remote_command//%/%%}")
+      else
+        override=(-t)
+        SSH_REMOTE_ARGS=("$cd_command; exec \${SHELL:-/usr/bin/env sh} -l")
+      fi
+    else
+      echo "Could not resolve SSH configuration; opening the original session" >&2
+    fi
+  fi
+
+  if [[ -z "$NO_ENV" ]]
+  then
+    override=(-o SendEnv=TMUX_SSH_SPLIT "${override[@]}")
+  fi
+  START_ARGS=("$SSH_BINARY" "${override[@]}" "${SSH_OPTIONS[@]}" -- "$SSH_DESTINATION" "${SSH_REMOTE_ARGS[@]}")
+}
+
 inject_remote_cwd() {
   local ssh_command="$1"
   local ssh_cwd
@@ -233,27 +396,14 @@ inject_remote_cwd() {
     return 0
   fi
 
-  local remote_command=(
-    "cd \"${ssh_cwd}\" 2>/dev/null"
-  )
-
-  local parent_cwd="${ssh_cwd%/*}"
-  if [[ -n "$parent_cwd" ]]
-  then
-    remote_command+=("||")
-    remote_command+=("cd \"${parent_cwd}\"")
-  fi
-
-  remote_command+=(
-    ";"
-    "exec \${SHELL:-/usr/bin/env sh} -l"
-  )
+  local remote_command
+  remote_command="$(remote_cd_command "$ssh_cwd"); exec \${SHELL:-/usr/bin/env sh} -l"
 
   if is_mosh_command "$ssh_command"
   then
-    ssh_command="$ssh_command -- sh -c '${remote_command[*]}'"
+    ssh_command="$ssh_command -- sh -c $(quote_shell_arg "$remote_command")"
   else
-    ssh_command="$ssh_command -t '${remote_command[*]}'"
+    ssh_command="$ssh_command -t $(quote_shell_arg "$remote_command")"
   fi
 
   echo "$ssh_command"
@@ -412,7 +562,18 @@ get_pane_path_osc7() {
     return 1
   fi
 
-  echo "$path"
+  # OSC 7 reports a file URI, so spaces and other characters may be encoded.
+  local decoded='' byte hex
+  while [[ "$path" =~ ^([^%]*)%([[:xdigit:]]{2})(.*)$ ]]
+  do
+    decoded+="${BASH_REMATCH[1]}"
+    hex="${BASH_REMATCH[2]}"
+    path="${BASH_REMATCH[3]}"
+    [[ "$hex" != 00 ]] || return 1
+    printf -v byte '%b' "\\x$hex"
+    decoded+="$byte"
+  done
+  printf '%s\n' "$decoded$path"
 }
 
 get_remote_path() {
@@ -568,19 +729,27 @@ then
 
   if [[ -n "$SSH_COMMAND" ]]
   then
-    if [[ -n "$STRIP_CMD" ]]
+    if [[ -n "$KEEP_REMOTE_CWD" || "$SSH_COMMAND" == *"$SSH_CWD_OVERRIDE"* ]] &&
+      parse_openssh_command "$SSH_COMMAND_PID" "$SSH_COMMAND"
     then
-      SSH_COMMAND_STRIPPED="$(strip_command "$SSH_COMMAND_PID" "$SSH_COMMAND")"
-
-      if [[ -z "$SSH_COMMAND_STRIPPED" ]]
+      OPENSSH_PARSED=1
+      SSH_HOST="$SSH_DESTINATION"
+      [[ -z "$STRIP_CMD" ]] || SSH_REMOTE_ARGS=()
+    else
+      if [[ -n "$STRIP_CMD" ]]
       then
-        echo "Could not strip command: $SSH_COMMAND" >&2
-      else
-        SSH_COMMAND="$SSH_COMMAND_STRIPPED"
+        SSH_COMMAND_STRIPPED="$(strip_command "$SSH_COMMAND_PID" "$SSH_COMMAND")"
+
+        if [[ -z "$SSH_COMMAND_STRIPPED" ]]
+        then
+          echo "Could not strip command: $SSH_COMMAND" >&2
+        else
+          SSH_COMMAND="$SSH_COMMAND_STRIPPED"
+        fi
       fi
+      SSH_HOST="$(extract_ssh_host "$SSH_COMMAND")"
     fi
 
-    SSH_HOST="$(extract_ssh_host "$SSH_COMMAND")"
     SSH_HOST="${SSH_HOST##*@}"
     if [[ -n "$SSH_HOST" ]] && is_ignored_ssh_host "$SSH_HOST"
     then
@@ -615,39 +784,53 @@ then
     exit 0
   fi
 
-  # Experimental
-  if [[ -n "$KEEP_REMOTE_CWD" ]]
+  DEFAULT_SHELL="$(get_tmux_option default-shell)"
+  DEFAULT_SHELL="${DEFAULT_SHELL:-/bin/sh}"
+  if [[ -n "$OPENSSH_PARSED" ]]
   then
-    SSH_COMMAND="$(inject_remote_cwd "$SSH_COMMAND")"
-  fi
-
-  if [[ -z "$NO_ENV" ]]
-  then
-    # Inject -o SendEnv TMUX_SSH_SPLIT=1 into the SSH command
-    SSH_COMMAND="$(inject_ssh_env "$SSH_COMMAND")"
-  fi
-
-  START_CMD="$SSH_COMMAND"
-
-  if [[ -z "$NO_SHELL" ]]
-  then
-    DEFAULT_SHELL="$(tmux show-option -gqv "default-shell")"
-
-    if [[ -z "$DEFAULT_SHELL" ]]
+    build_openssh_split
+  else
+    if [[ -n "$KEEP_REMOTE_CWD" ]]
     then
-      # Fall back to sh
-      DEFAULT_SHELL="$(command -v sh)"
+      if [[ "$SSH_COMMAND" =~ ^([^[:space:]]*/)?ssh[[:space:]] ]]
+      then
+        echo "Could not read SSH arguments; opening the original session" >&2
+      else
+        SSH_COMMAND="$(inject_remote_cwd "$SSH_COMMAND")"
+      fi
     fi
-
-    # Open default shell on exit (SSH timeout, Ctrl-C etc.)
-    START_CMD="trap '${DEFAULT_SHELL}' EXIT INT; ${START_CMD}"
+    if [[ -z "$NO_ENV" ]]
+    then
+      SSH_COMMAND="$(inject_ssh_env "$SSH_COMMAND")"
+    fi
+    START_ARGS=("$DEFAULT_SHELL" -c "$SSH_COMMAND")
   fi
 
+  BANNER=
   if [[ -n "$VERBOSE" ]]
   then
-    # Escape single quotes in the command
-    SSH_COMMAND_ESCAPED=${SSH_COMMAND//\'/\'\\\'\'}
-    START_CMD="echo -e '🧙👉 Running \e[34;1m\$ ${SSH_COMMAND_ESCAPED}\e[0m'; ${START_CMD}"
+    BANNER="Running ${SSH_COMMAND%%[[:space:]]*} ${SSH_DESTINATION:-$SSH_HOST}"
+    if [[ -n "$SSH_SPLIT_CWD" ]]
+    then
+      BANNER+=" (remote directory ${SSH_SPLIT_CWD/#\$HOME/\~})"
+    fi
+  fi
+
+  FALLBACK_SHELL=
+  [[ -n "$NO_SHELL" ]] || FALLBACK_SHELL="$DEFAULT_SHELL"
+  if [[ -n "$BANNER" || -n "$FALLBACK_SHELL" ]]
+  then
+    # shellcheck disable=SC2016 # The pane wrapper expands its own arguments.
+    START_ARGS=(/bin/sh -c '
+      banner=$1
+      fallback=$2
+      shift 2
+      if [ -n "$banner" ]; then printf "%s\n" "$banner"; fi
+      if [ -z "$fallback" ]; then exec "$@"; fi
+      trap '\''exec "$fallback"'\'' EXIT
+      trap '\''exit 130'\'' INT
+      "$@"
+    ' tmux-ssh-split "$BANNER" "$FALLBACK_SHELL" "${START_ARGS[@]}")
   fi
 
   if [[ -n "$WINDOW" ]]
@@ -656,12 +839,12 @@ then
     SPLIT_ARGS=("${SPLIT_ARGS[@]/-h}")
     SPLIT_ARGS=("${SPLIT_ARGS[@]/-v}")
 
-    tmux new-window "${SPLIT_ARGS[@]}" "$START_CMD"
+    tmux new-window "${SPLIT_ARGS[@]}" "${START_ARGS[@]}"
   elif [[ -n "$RESPAWN" ]]
   then
-    tmux respawn-pane -k "${SPLIT_ARGS[@]}" "$START_CMD"
+    tmux respawn-pane -k "${SPLIT_ARGS[@]}" "${START_ARGS[@]}"
   else
-    tmux split "${SPLIT_ARGS[@]}" "$START_CMD"
+    tmux split "${SPLIT_ARGS[@]}" "${START_ARGS[@]}"
   fi
 fi
 
